@@ -202,8 +202,27 @@ def _all_paragraphs(doc):
             yield Paragraph(p, None)
 
 
+_TEXT_TAGS = (qn("w:t"), qn("w:delText"))
+
+
+def _tracked_change_text(paragraph) -> str:
+    """Text inside tracked insertions and deletions, which paragraph.text skips."""
+    parts = []
+    for change in paragraph._p.iter(qn("w:ins"), qn("w:del")):
+        text = "".join(el.text or "" for el in change.iter(*_TEXT_TAGS))
+        if text:
+            parts.append(text)
+    return " ".join(parts)
+
+
 def extract_full_docx_text(doc) -> str:
-    return "\n".join(p.text for p in _all_paragraphs(doc))
+    lines = []
+    for p in _all_paragraphs(doc):
+        lines.append(p.text)
+        tracked = _tracked_change_text(p)
+        if tracked:
+            lines.append(tracked)
+    return "\n".join(lines)
 
 
 def apply_entities_to_docx(doc, entities):
@@ -211,6 +230,29 @@ def apply_entities_to_docx(doc, entities):
     entities = sorted(entities, key=lambda e: len(e.get("value", "")), reverse=True)
     for p in _all_paragraphs(doc):
         apply_entities_to_paragraph(p, entities)
+        apply_entities_to_tracked_changes(p, entities)
+
+
+def apply_entities_to_tracked_changes(paragraph, entities):
+    """Redact the text of each tracked insertion (w:ins) and deletion (w:del).
+
+    The change's text is redacted as a whole, so a value split across its runs
+    is still found; the result goes in its first text element and the rest are
+    emptied, keeping the change itself (and its formatting) in place.
+    """
+    for change in paragraph._p.iter(qn("w:ins"), qn("w:del")):
+        elements = list(change.iter(*_TEXT_TAGS))
+        original = "".join(el.text or "" for el in elements)
+        if not original.strip():
+            continue
+        redacted = redact_string(original, entities)
+        if redacted == original:
+            continue
+        elements[0].text = redacted
+        for el in elements[1:]:
+            el.text = ""
+        if redacted != redacted.strip():
+            elements[0].set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
 
 
 def redact_string(value: str, entities) -> str:
@@ -235,6 +277,9 @@ def redact_link_target(target: str, entities) -> str:
     redacted = redact_string(decoded, entities)
     return target if redacted == decoded else redacted
 
+
+# Attributes that name a person: replaced with these values.
+_PERSON_ATTRS = {"author": "Redacted", "initials": "", "userId": "", "providerId": ""}
 
 _FIELD_LINK = re.compile(r'(HYPERLINK\s+")([^"]*)(")', re.IGNORECASE)
 
@@ -278,14 +323,14 @@ def scrub_docx_hidden_pii(doc, entities, engine: Engine | None = None):
                 new = _redact_field_code(instr, entities)
                 changed |= new != instr
                 el.set(qn("w:instr"), new)
-        # Who wrote comments and tracked changes
+        # Who wrote comments and tracked changes. Matched by local name, so
+        # w:author and w15:author (word/people.xml) are both covered.
         for el in editor.root.iter():
-            if el.get(qn("w:author")):
-                el.set(qn("w:author"), "Redacted")
-                changed = True
-            if el.get(qn("w:initials")):
-                el.set(qn("w:initials"), "")
-                changed = True
+            for attr, value in list(el.attrib.items()):
+                name = attr.rsplit("}", 1)[-1]
+                if name in _PERSON_ATTRS and value:
+                    el.set(attr, _PERSON_ATTRS[name])
+                    changed = True
         if changed or id(part) in editors:
             editor.save()
 

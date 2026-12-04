@@ -74,3 +74,61 @@ def test_redact_link_target():
     assert redact_link_target("tel:+15551234567", []) == "tel:[PHONE]"
     assert redact_link_target("https://example.com/", []) == "https://example.com/"
     assert redact_link_target("https://x.com/u?e=a%40b.com", []) == "https://x.com/u?e=[EMAIL]"
+
+
+W15 = "http://schemas.microsoft.com/office/word/2012/wordml"
+PEOPLE_XML = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    f'<w15:people xmlns:w15="{W15}">'
+    '<w15:person w15:author="Sam Rivera">'
+    '<w15:presenceInfo w15:providerId="AD" w15:userId="S::sam.rivera@example.com::abc"/>'
+    '</w15:person></w15:people>'
+).encode()
+
+
+def _tracked(paragraph, kind, text, split=False):
+    """Append a tracked insertion or deletion by 'Sam Rivera'."""
+    change = OxmlElement(f"w:{kind}")
+    change.set(qn("w:id"), str(len(paragraph._p)))
+    change.set(qn("w:author"), "Sam Rivera")
+    change.set(qn("w:date"), "2026-12-01T10:00:00Z")
+    pieces = [text[:5], text[5:]] if split else [text]
+    for piece in pieces:
+        run = OxmlElement("w:r")
+        t = OxmlElement("w:t" if kind == "ins" else "w:delText")
+        t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+        t.text = piece
+        run.append(t)
+        change.append(run)
+    paragraph._p.append(change)
+
+
+def test_tracked_changes_and_people_part_are_redacted(tmp_path):
+    from docx.opc.packuri import PackURI
+    from docx.opc.part import Part
+
+    d = docx.Document()
+    p = d.add_paragraph("Notes: ")
+    # Split across two runs inside the insertion, to check it's redacted as a whole
+    _tracked(p, "ins", "call 555-987-6543 or kim.lee@example.com", split=True)
+    _tracked(p, "del", "old SSN 123-45-6789")
+    people = Part(PackURI("/word/people.xml"),
+                  "application/vnd.openxmlformats-officedocument.wordprocessingml.people+xml",
+                  PEOPLE_XML, d.part.package)
+    d.part.relate_to(people, "http://schemas.microsoft.com/office/2011/relationships/people")
+    src = tmp_path / "tracked.docx"
+    d.save(src)
+    assert "555-987-6543" in _all_xml(src) and "Sam Rivera" in _all_xml(src)
+
+    out = process_file(str(src), ENGINE)["output"]
+    xml = _all_xml(out)
+    for secret in ("555-987-6543", "987-6543", "kim.lee@example.com", "123-45-6789",
+                   "Sam Rivera", "sam.rivera@example.com"):
+        assert secret not in xml, secret
+    assert "[PHONE]" in xml and "[EMAIL]" in xml and "[SSN]" in xml
+    with zipfile.ZipFile(out) as z:
+        assert 'w15:author="Redacted"' in z.read("word/people.xml").decode()
+    # Still a valid document with the tracked changes in place
+    r = docx.Document(out)
+    assert r.element.body.find(".//" + qn("w:ins")) is not None
+    assert r.element.body.find(".//" + qn("w:del")) is not None
