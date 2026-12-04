@@ -1,8 +1,7 @@
-import os
 import customtkinter as ctk
 from tkinter import filedialog
 
-from file_ops import process_file, process_folder
+from file_ops import process_file, find_files
 
 
 # -----------------------------
@@ -101,14 +100,14 @@ class App(ctk.CTk):
 
         self.status.configure(text="Processing folder...")
 
-        files = []
-
-        for root_dir, _, filenames in os.walk(folder):
-            for f in filenames:
-                if f.lower().endswith((".txt", ".docx")):
-                    files.append(os.path.join(root_dir, f))
+        files = find_files(folder)
 
         total = len(files)
+
+        if total == 0:
+            self.render_result({"text": "No new .txt or .docx files to redact in this folder.", "entities": []})
+            self.status.configure(text="Done ✓")
+            return
 
         self.progress.set(0)
 
@@ -174,4 +173,4 @@ class App(ctk.CTk):
 # -----------------------------
 if __name__ == "__main__":
     app = App()
-    app.mainloop()
+    app.mainloop()

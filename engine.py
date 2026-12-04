@@ -7,12 +7,24 @@ from transformers import AutoTokenizer, AutoModelForTokenClassification
 # -----------------------------
 model_id = "openai/privacy-filter"
 
-tokenizer = AutoTokenizer.from_pretrained(model_id)
-
 device = "cuda" if torch.cuda.is_available() else "cpu"
-model = AutoModelForTokenClassification.from_pretrained(model_id).to(device)
 
-id2label = model.config.id2label
+# Loaded on first use, so importing this module is cheap and tests can
+# replace the model with a stub.
+_tokenizer = None
+_model = None
+_id2label = None
+
+
+def _load_model():
+    global _tokenizer, _model, _id2label
+
+    if _model is None:
+        _tokenizer = AutoTokenizer.from_pretrained(model_id)
+        _model = AutoModelForTokenClassification.from_pretrained(model_id).to(device)
+        _id2label = _model.config.id2label
+
+    return _tokenizer, _model, _id2label
 
 
 # -----------------------------
@@ -29,6 +41,8 @@ FALLBACK_PATTERNS = {
 # MAIN REDACTION FUNCTION
 # -----------------------------
 def redact(text: str):
+
+    tokenizer, model, id2label = _load_model()
 
     inputs = tokenizer(text, return_tensors="pt", truncation=True)
     inputs = {k: v.to(device) for k, v in inputs.items()}
@@ -131,4 +145,4 @@ def redact(text: str):
     return {
         "text": output_text,
         "entities": structured_entities
-    }
+    }

@@ -24,13 +24,37 @@ def process_file(path):
     return {"text": "", "entities": []}
 
 
-def process_folder(folder):
+SUPPORTED_EXTENSIONS = (".txt", ".docx")
+REDACTED_SUFFIX = "_redacted"
+
+
+def is_redacted_output(path):
+    """True for files this tool wrote, such as report_redacted.docx."""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    return stem.lower().endswith(REDACTED_SUFFIX)
+
+
+def find_files(folder):
+    """Files in a folder (recursively) that should be redacted.
+
+    Skips earlier output (*_redacted.*) so a second run does not produce
+    *_redacted_redacted.* copies, and skips Word lock files (~$*.docx).
+    """
     files = []
 
     for root_dir, _, filenames in os.walk(folder):
-        for f in filenames:
-            if f.lower().endswith((".txt", ".docx")):
-                files.append(os.path.join(root_dir, f))
+        for f in sorted(filenames):
+            if not f.lower().endswith(SUPPORTED_EXTENSIONS):
+                continue
+            if f.startswith("~$") or is_redacted_output(f):
+                continue
+            files.append(os.path.join(root_dir, f))
+
+    return files
+
+
+def process_folder(folder):
+    files = find_files(folder)
 
     for file_path in files:
         process_file(file_path)
@@ -128,4 +152,4 @@ def apply_entities_to_paragraph(paragraph, entities):
     if paragraph.runs:
         paragraph.runs[0].text = redacted
     else:
-        paragraph.add_run(redacted)
+        paragraph.add_run(redacted)
