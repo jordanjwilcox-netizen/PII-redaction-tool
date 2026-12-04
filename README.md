@@ -21,3 +21,28 @@ A local AI-powered privacy redaction desktop app built on OpenAI Privacy Filter
 ```bash
 pip install -r requirements.txt
 python app.py
+```
+
+The app processes files on a background thread, so the window stays responsive
+on large folders. A Cancel button stops a folder run after the current file.
+
+## Command line
+
+```bash
+python cli.py notes.txt                  # writes notes_redacted.txt next to it
+python cli.py contracts/ -o redacted/    # whole folder, structure mirrored into redacted/
+python cli.py contracts/ --dry-run       # report what would be redacted, write nothing
+python cli.py report.docx --json         # JSON report on stdout (add --show-values for the values)
+python cli.py notes.txt --regex-only     # skip the AI model: fast, no torch needed
+```
+
+Exit status is 0 on success, 1 if any file failed, 2 on bad arguments.
+Earlier `*_redacted.*` outputs are skipped when scanning folders.
+
+## Layout
+
+- `engine.py`: detection and redaction (`Engine`), no UI code. The model loads on first use.
+- `file_ops.py`: .txt/.docx and folder processing, with progress callbacks.
+- `cli.py`: command line.
+- `app.py`: customtkinter desktop UI.
+- `tests/`: `python -m pytest` (uses regex-only mode, no model download).
