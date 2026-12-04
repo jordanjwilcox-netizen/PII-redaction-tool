@@ -2,7 +2,7 @@
 
 Most tests swap the Hugging Face model for a small stub, so the suite runs
 offline in a few seconds. The stub tags chosen words as PII the same way the
-real token classifier does (B-/I- labels on subword tokens), which exercises
+real token classifier does (BIOES labels on tokens), which exercises
 engine.py's entity parsing, the regex fallback and the file writers for real.
 """
 import os
@@ -18,15 +18,24 @@ if ROOT not in sys.path:
 
 import engine  # noqa: E402
 
-LABELS = ["O", "B-PERSON", "I-PERSON"]
+# BIOES labels, named like the real model's (for example "private_person").
+LABELS = ["O", "B-private_person", "I-private_person", "E-private_person", "S-private_person"]
+O, B, I, E, S = range(5)
+
+CLS_ID, SEP_ID = 0, 1
 
 
 class FakeTokenizer:
-    """Splits on whitespace and marks word starts with 'Ġ' like a BPE tokenizer."""
+    """Word and punctuation tokens, with 'Ġ' marking a leading space like BPE.
+
+    Supports both call styles the engine uses: tensors with [CLS]/[SEP]
+    (return_tensors="pt"), and plain lists with character offsets
+    (add_special_tokens=False, return_offsets_mapping=True).
+    """
 
     def __init__(self):
-        self.vocab = {"[CLS]": 0, "[SEP]": 1}
-        self.tokens = {0: "[CLS]", 1: "[SEP]"}
+        self.vocab = {"[CLS]": CLS_ID, "[SEP]": SEP_ID}
+        self.tokens = {CLS_ID: "[CLS]", SEP_ID: "[SEP]"}
 
     def _id(self, token):
         if token not in self.vocab:
@@ -35,57 +44,74 @@ class FakeTokenizer:
             self.tokens[new_id] = token
         return self.vocab[token]
 
-    def __call__(self, text, return_tensors="pt", truncation=True, return_offsets_mapping=False, **kwargs):
-        matches = list(re.finditer(r"\S+", text))
-        pieces = ["[CLS]"] + [m.group() if i == 0 else "Ġ" + m.group() for i, m in enumerate(matches)] + ["[SEP]"]
-        ids = torch.tensor([[self._id(p) for p in pieces]])
-        out = {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+    def _split(self, text):
+        pieces = []
+        for m in re.finditer(r"\w+|[^\w\s]", text):
+            spaced = m.start() > 0 and text[m.start() - 1].isspace()
+            pieces.append(("Ġ" if spaced else "") + m.group())
+            pieces[-1] = (pieces[-1], m.span())
+        return pieces
+
+    def __call__(self, text, return_tensors=None, add_special_tokens=True,
+                 return_offsets_mapping=False, truncation=True, **kwargs):
+        pieces = self._split(text)
+        ids = [self._id(tok) for tok, _ in pieces]
+        spans = [span for _, span in pieces]
+        if add_special_tokens:
+            ids = [CLS_ID] + ids + [SEP_ID]
+            spans = [(0, 0)] + spans + [(0, 0)]
+
+        out = {"input_ids": ids, "attention_mask": [1] * len(ids)}
         if return_offsets_mapping:
-            # Character spans like a fast tokenizer; (0, 0) for special tokens.
-            spans = [(0, 0)] + [m.span() for m in matches] + [(0, 0)]
-            out["offset_mapping"] = torch.tensor([spans])
+            out["offset_mapping"] = spans
+        if return_tensors == "pt":
+            out = {k: torch.tensor([v]) for k, v in out.items()}
         return out
+
+    def build_inputs_with_special_tokens(self, ids):
+        return [CLS_ID] + list(ids) + [SEP_ID]
 
     def convert_ids_to_tokens(self, ids):
         return [self.tokens[int(i)] for i in ids]
 
 
 class FakeModel:
-    """Labels any token whose word is in `person_words` as a PERSON."""
+    """Tags tokens whose word is in `person_words` as private_person (BIOES)."""
 
     def __init__(self, tokenizer, person_words=()):
         self.tokenizer = tokenizer
         self.person_words = set(person_words)
+        self.config = type("Config", (), {"id2label": dict(enumerate(LABELS))})()
 
-    def __call__(self, input_ids, attention_mask=None, **kwargs):
+    def to(self, device):
+        return self
+
+    def eval(self):
+        return self
+
+    def __call__(self, input_ids=None, attention_mask=None, **kwargs):
         tokens = self.tokenizer.convert_ids_to_tokens(input_ids[0])
+        is_person = [t.replace("Ġ", "") in self.person_words for t in tokens]
+
         logits = torch.full((1, len(tokens), len(LABELS)), -5.0)
-        prev_person = False
-        for i, tok in enumerate(tokens):
-            word = tok.replace("Ġ", "").strip(".,;:")
-            if word in self.person_words:
-                label = 2 if prev_person else 1
-                prev_person = True
+        for i, person in enumerate(is_person):
+            if not person:
+                label = O
             else:
-                label = 0
-                prev_person = False
+                prev = i > 0 and is_person[i - 1]
+                nxt = i + 1 < len(is_person) and is_person[i + 1]
+                label = {(False, False): S, (False, True): B, (True, True): I, (True, False): E}[(prev, nxt)]
             logits[0, i, label] = 5.0
 
-        class Output:
-            pass
-
-        out = Output()
-        out.logits = logits
-        return out
+        return type("Output", (), {"logits": logits})()
 
 
 @pytest.fixture
 def fake_model(monkeypatch):
-    """Use the stub model. Call the returned function to choose PERSON words."""
+    """Use the stub model. Call the returned function to choose which words are names."""
     tokenizer = FakeTokenizer()
     model = FakeModel(tokenizer)
-    id2label = dict(enumerate(LABELS))
-    monkeypatch.setattr(engine, "_load_model", lambda: (tokenizer, model, id2label))
+    monkeypatch.setattr(engine, "_load_model", lambda *args, **kwargs: (tokenizer, model, model.config.id2label))
 
     def set_person_words(*words):
         model.person_words = set(words)
