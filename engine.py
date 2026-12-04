@@ -1,134 +1,274 @@
+"""Detection and redaction engine.
+
+This module has no UI code. It finds PII in plain text with the
+openai/privacy-filter token-classification model plus regex fallbacks,
+and replaces each finding with a ``[TYPE]`` placeholder.
+
+The model is loaded lazily, on first use, so importing this module is cheap
+(the CLI's ``--help`` and the regex-only mode never touch torch).
+
+Typical use::
+
+    from engine import Engine
+
+    engine = Engine()                 # model + regex
+    engine = Engine(use_model=False)  # regex only, no torch needed
+    result = engine.redact("Email jane@example.com")
+    result["text"]      # "Email [EMAIL]"
+    result["entities"]  # [{"type": "EMAIL", "value": ..., "start": ..., "end": ..., "confidence": ...}]
+"""
+
+from __future__ import annotations
+
+import logging
 import re
-import torch
-from transformers import AutoTokenizer, AutoModelForTokenClassification
+import threading
+from dataclasses import asdict, dataclass
 
-# -----------------------------
-# MODEL
-# -----------------------------
-model_id = "openai/privacy-filter"
+log = logging.getLogger(__name__)
 
-tokenizer = AutoTokenizer.from_pretrained(model_id)
+DEFAULT_MODEL_ID = "openai/privacy-filter"
 
-device = "cuda" if torch.cuda.is_available() else "cpu"
-model = AutoModelForTokenClassification.from_pretrained(model_id).to(device)
-
-id2label = model.config.id2label
-
-
-# -----------------------------
-# FALLBACK PATTERNS (CRITICAL FIX)
-# -----------------------------
+# Regex fallbacks, applied in addition to the model.
 FALLBACK_PATTERNS = {
-    "EMAIL": r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+",
-    "PHONE": r"\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b",
-    "SSN": r"\b\d{3}-\d{2}-\d{4}\b",
+    "EMAIL": re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+"),
+    "PHONE": re.compile(r"(?<!\w)(?:\+?1[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]?\d{3}[-.\s]?\d{4}\b"),
+    "SSN": re.compile(r"\b\d{3}-\d{2}-\d{4}\b"),
 }
 
 
-# -----------------------------
-# MAIN REDACTION FUNCTION
-# -----------------------------
-def redact(text: str):
+@dataclass
+class Entity:
+    type: str
+    value: str
+    start: int
+    end: int
+    confidence: float
+    source: str = "model"  # "model" or "regex"
 
-    inputs = tokenizer(text, return_tensors="pt", truncation=True)
-    inputs = {k: v.to(device) for k, v in inputs.items()}
+    def to_dict(self) -> dict:
+        return asdict(self)
 
-    with torch.no_grad():
-        outputs = model(**inputs)
 
-    logits = outputs.logits[0]
-    preds = torch.argmax(logits, dim=-1)
+# ---------------------------------------------------------------------------
+# Pure helpers (no torch): easy to unit test
+# ---------------------------------------------------------------------------
+def spans_from_labels(labels, offsets, scores):
+    """Turn per-token BIOES labels into character spans.
 
-    tokens = tokenizer.convert_ids_to_tokens(inputs["input_ids"][0])
-    labels = [id2label[p.item()] for p in preds]
+    ``labels``  per-token label strings, e.g. "O", "B-private_person", "S-private_email"
+    ``offsets`` per-token (start, end) character offsets; (0, 0) marks special tokens
+    ``scores``  per-token confidence of the predicted label
 
-    # -----------------------------
-    # DEBUG (optional)
-    # -----------------------------
-    print("\n--- DEBUG ---")
-    print("TOKENS:", tokens)
-    print("LABELS:", labels)
-    print("-------------\n")
+    Returns a list of (label, start, end, confidence). Handles B/I/E/S tags and
+    plain BIO; an I- or E- with no open span starts a new one, and a change of
+    type closes the open span.
+    """
+    spans = []
+    cur_label = None
+    cur_start = cur_end = 0
+    cur_scores = []
 
-    # -----------------------------
-    # BIO ENTITY PARSING (FIXED)
-    # -----------------------------
-    entities = []
-    current_tokens = []
-    current_label = None
+    def flush():
+        nonlocal cur_label, cur_scores
+        if cur_label is not None and cur_end > cur_start:
+            spans.append((cur_label, cur_start, cur_end, sum(cur_scores) / len(cur_scores)))
+        cur_label, cur_scores = None, []
 
-    for token, label in zip(tokens, labels):
-
-        if token in ["[CLS]", "[SEP]"]:
+    for label, (start, end), score in zip(labels, offsets, scores):
+        if start == end:  # special token ([CLS], <s>, padding...)
+            continue
+        if label == "O" or "-" not in label:
+            flush()
             continue
 
-        # clean subword tokens
-        clean_token = token.replace("Ġ", "").replace("##", "")
-
-        # NO ENTITY
-        if label == "O":
-            if current_tokens:
-                entities.append((current_label, current_tokens))
-                current_tokens = []
-                current_label = None
+        tag, ent = label.split("-", 1)
+        if tag == "S":
+            flush()
+            spans.append((ent, start, end, score))
             continue
+        if tag == "B" or cur_label != ent:
+            flush()
+            cur_label, cur_start, cur_scores = ent, start, []
+        cur_end = end
+        cur_scores.append(score)
+        if tag == "E":
+            flush()
 
-        # START ENTITY
-        if label.startswith("B-"):
+    flush()
+    return spans
 
-            if current_tokens:
-                entities.append((current_label, current_tokens))
 
-            current_label = label.replace("B-", "")
-            current_tokens = [clean_token]
+def trim_span(text, start, end):
+    """Shrink a span so it doesn't start or end on whitespace."""
+    while start < end and text[start].isspace():
+        start += 1
+    while end > start and text[end - 1].isspace():
+        end -= 1
+    return start, end
+
+
+def merge_entities(entities):
+    """Drop entities that overlap an earlier-starting or longer one."""
+    ordered = sorted(entities, key=lambda e: (e.start, -(e.end - e.start)))
+    kept = []
+    for e in ordered:
+        if kept and e.start < kept[-1].end:
             continue
+        kept.append(e)
+    return kept
 
-        # INSIDE ENTITY
-        if label.startswith("I-") or label.startswith("E-"):
-            current_tokens.append(clean_token)
-            continue
 
-    # flush last
-    if current_tokens:
-        entities.append((current_label, current_tokens))
+def apply_redactions(text, entities):
+    """Replace each entity's span with ``[TYPE]``. Entities must not overlap."""
+    out = []
+    pos = 0
+    for e in sorted(entities, key=lambda e: e.start):
+        out.append(text[pos:e.start])
+        out.append(f"[{e.type}]")
+        pos = e.end
+    out.append(text[pos:])
+    return "".join(out)
 
-    # -----------------------------
-    # FALLBACK (CRITICAL FIX)
-    # -----------------------------
-    fallback_entities = []
 
+def regex_entities(text):
+    found = []
     for label, pattern in FALLBACK_PATTERNS.items():
+        for m in pattern.finditer(text):
+            found.append(Entity(label, m.group(), m.start(), m.end(), 1.0, "regex"))
+    return found
 
-        for match in re.findall(pattern, text):
 
-            fallback_entities.append((label, [match]))
+# ---------------------------------------------------------------------------
+# Engine
+# ---------------------------------------------------------------------------
+def _load_model(model_id, device=None):
+    """Load (tokenizer, model, device). Tests can monkeypatch this to inject a stub."""
+    import torch
+    from transformers import AutoModelForTokenClassification, AutoTokenizer
 
-    # merge model + fallback
-    entities.extend(fallback_entities)
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    log.info("Loading %s on %s", model_id, device)
+    tokenizer = AutoTokenizer.from_pretrained(model_id)
+    model = AutoModelForTokenClassification.from_pretrained(model_id).to(device)
+    model.eval()
+    return tokenizer, model, device
 
-    # -----------------------------
-    # BUILD OUTPUT
-    # -----------------------------
-    output_text = text
-    structured_entities = []
 
-    # stable confidence proxy (model-level, not token noise)
-    confidence = float(torch.softmax(logits, dim=-1).max().item())
+class Engine:
+    """PII detector and redactor. Safe to share between threads."""
 
-    for label, tokens_list in entities:
+    def __init__(self, model_id: str = DEFAULT_MODEL_ID, use_model: bool = True, device: str | None = None):
+        self.model_id = model_id
+        self.use_model = use_model
+        self.device = device
+        self._tokenizer = None
+        self._model = None
+        self._lock = threading.Lock()
 
-        value = "".join(tokens_list).replace(" ", "")
+    # -- model ---------------------------------------------------------------
+    @property
+    def loaded(self) -> bool:
+        return self._model is not None
 
-        structured_entities.append({
-            "type": label,
-            "value": value,
-            "confidence": round(confidence, 2)
-        })
+    def load(self):
+        """Load the tokenizer and model if not loaded yet. Called automatically."""
+        if not self.use_model or self._model is not None:
+            return
+        with self._lock:
+            if self._model is not None:
+                return
+            tokenizer, model, device = _load_model(self.model_id, self.device)
+            self.device = device
+            self._tokenizer = tokenizer
+            self._model = model
 
-        # redact in text
-        output_text = output_text.replace(value, f"[{label}]")
+    def _model_entities(self, text):
+        import torch
 
-    return {
-        "text": output_text,
-        "entities": structured_entities
-    }
+        self.load()
+        tok, model = self._tokenizer, self._model
+        fast = getattr(tok, "is_fast", False)
+
+        inputs = tok(text, return_tensors="pt", truncation=True, return_offsets_mapping=fast)
+        offsets = inputs.pop("offset_mapping", None)
+        inputs = {k: v.to(self.device) for k, v in inputs.items()}
+
+        # Inference only; the lock keeps one forward pass at a time so a
+        # shared engine is safe to call from a worker thread.
+        with self._lock, torch.no_grad():
+            logits = model(**inputs).logits[0]
+
+        probs = torch.softmax(logits, dim=-1)
+        scores, preds = probs.max(dim=-1)
+        id2label = model.config.id2label
+        labels = [id2label[int(p)] for p in preds]
+        scores = [float(s) for s in scores]
+
+        if offsets is not None:
+            offs = [tuple(int(x) for x in pair) for pair in offsets[0].tolist()]
+        else:
+            offs = self._approx_offsets(text, inputs["input_ids"][0])
+
+        entities = []
+        for label, start, end, conf in spans_from_labels(labels, offs, scores):
+            start, end = trim_span(text, start, end)
+            if end > start:
+                entities.append(Entity(label, text[start:end], start, end, round(conf, 2), "model"))
+        return entities
+
+    def _approx_offsets(self, text, input_ids):
+        """Offsets for slow tokenizers: locate each decoded token in the text."""
+        offs = []
+        pos = 0
+        haystack = text.lower()
+        special = set(self._tokenizer.all_special_ids)
+        for tid in input_ids.tolist():
+            if tid in special:
+                offs.append((0, 0))
+                continue
+            piece = self._tokenizer.decode([tid]).strip()
+            piece = piece.removeprefix("##").lower()
+            idx = haystack.find(piece, pos) if piece else -1
+            if idx < 0:
+                offs.append((0, 0))
+                continue
+            offs.append((idx, idx + len(piece)))
+            pos = idx + len(piece)
+        return offs
+
+    # -- public API ------------------------------------------------------------
+    def detect(self, text: str) -> list[Entity]:
+        """Find PII spans in ``text``, model and regex merged, sorted by position."""
+        if not text:
+            return []
+        entities = self._model_entities(text) if self.use_model else []
+        entities.extend(regex_entities(text))
+        return merge_entities(entities)
+
+    def redact(self, text: str) -> dict:
+        """Return ``{"text": redacted_text, "entities": [entity dicts]}``."""
+        entities = self.detect(text)
+        return {
+            "text": apply_redactions(text, entities),
+            "entities": [e.to_dict() for e in entities],
+        }
+
+
+# ---------------------------------------------------------------------------
+# Backward-compatible module-level API
+# ---------------------------------------------------------------------------
+_default_engine: Engine | None = None
+_default_lock = threading.Lock()
+
+
+def get_default_engine() -> Engine:
+    global _default_engine
+    with _default_lock:
+        if _default_engine is None:
+            _default_engine = Engine()
+        return _default_engine
+
+
+def redact(text: str) -> dict:
+    return get_default_engine().redact(text)
