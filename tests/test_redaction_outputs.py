@@ -88,8 +88,10 @@ def test_txt_without_pii_is_unchanged(tmp_path, fake_model):
     assert (tmp_path / "notes_redacted.txt").read_text(encoding="utf-8") == src.read_text(encoding="utf-8")
 
 
+# Not strict: the fix (redacting by character offsets) is on another branch,
+# and this should start passing when it lands. Remove the marker then.
 @pytest.mark.xfail(
-    strict=True,
+    strict=False,
     reason="Known bug: engine.py joins model tokens without spaces, so a "
     "multi-word name becomes 'MariaGonzalez' and never matches the text.",
 )
