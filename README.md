@@ -6,6 +6,8 @@ A local AI-powered privacy redaction desktop app built on OpenAI Privacy Filter
 - Redacts emails, phone numbers, SSNs
 - Supports .txt and .docx files
 - Preserves Word formatting
+- Also scrubs hidden Word PII: link addresses (mailto:), field codes, comments, footnotes, tracked-change and comment authors, and document properties (Author, Company...)
+- Long documents are scanned in overlapping chunks, so nothing past the model's input limit is skipped
 - Detects PII using AI + regex fallback
 - Allows for single file and fodler level redaction
 - UI lists data identified with confidence score 

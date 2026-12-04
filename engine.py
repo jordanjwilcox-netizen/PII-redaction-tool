@@ -36,6 +36,16 @@ FALLBACK_PATTERNS = {
     "SSN": re.compile(r"\b\d{3}-\d{2}-\d{4}\b"),
 }
 
+# Regex types that win over the model's label when the two overlap. The model
+# tends to call an SSN an account_number; the SSN pattern is more specific.
+REGEX_TYPE_WINS = {"SSN"}
+
+# Long text goes through the model in overlapping windows of tokens. Each
+# token keeps the prediction from the window where it has the most context on
+# both sides, so nothing past the model's input limit is skipped.
+CHUNK_TOKENS = 4096
+CHUNK_OVERLAP = 256
+
 
 @dataclass
 class Entity:
@@ -108,15 +118,51 @@ def trim_span(text, start, end):
     return start, end
 
 
-def merge_entities(entities):
-    """Drop entities that overlap an earlier-starting or longer one."""
+def merge_entities(entities, text=None):
+    """Merge overlapping entities into one covering both, so no part of
+    either is left unredacted.
+
+    The merged entity takes the type of a regex match in ``REGEX_TYPE_WINS``
+    if one is involved, otherwise the type of the longest piece.
+    """
     ordered = sorted(entities, key=lambda e: (e.start, -(e.end - e.start)))
-    kept = []
+    merged = []
     for e in ordered:
-        if kept and e.start < kept[-1].end:
+        if not merged or e.start >= merged[-1].end:
+            merged.append(Entity(**e.to_dict()))
             continue
-        kept.append(e)
-    return kept
+        cur = merged[-1]
+        cur_wins = cur.source == "regex" and cur.type in REGEX_TYPE_WINS
+        new_wins = e.source == "regex" and e.type in REGEX_TYPE_WINS
+        if new_wins and not cur_wins or (not cur_wins and e.end - e.start > cur.end - cur.start):
+            cur.type, cur.confidence, cur.source = e.type, e.confidence, e.source
+        if e.end > cur.end:
+            cur.end = e.end
+    if text is not None:
+        for m in merged:
+            m.value = text[m.start:m.end]
+    return merged
+
+
+def windows(n_tokens, size=CHUNK_TOKENS, overlap=CHUNK_OVERLAP):
+    """Yield (start, end, keep_start, keep_end) token windows.
+
+    Windows overlap by ``overlap`` tokens; each keeps predictions only for
+    [keep_start, keep_end), split at the middle of each overlap.
+    """
+    if n_tokens <= size:
+        yield 0, n_tokens, 0, n_tokens
+        return
+    step = size - overlap
+    start = 0
+    while True:
+        end = min(start + size, n_tokens)
+        keep_start = 0 if start == 0 else start + overlap // 2
+        keep_end = n_tokens if end == n_tokens else end - overlap // 2
+        yield start, end, keep_start, keep_end
+        if end == n_tokens:
+            break
+        start += step
 
 
 def apply_redactions(text, entities):
@@ -162,6 +208,8 @@ class Engine:
         self.model_id = model_id
         self.use_model = use_model
         self.device = device
+        self.chunk_tokens = CHUNK_TOKENS
+        self.chunk_overlap = CHUNK_OVERLAP
         self._tokenizer = None
         self._model = None
         self._lock = threading.Lock()
@@ -183,32 +231,74 @@ class Engine:
             self._tokenizer = tokenizer
             self._model = model
 
-    def _model_entities(self, text):
+    def _special_tokens(self):
+        """Token ids the tokenizer puts before and after a text.
+
+        Worked out by tokenizing a sample with and without special tokens,
+        which works on every tokenizer (unlike build_inputs_with_special_tokens,
+        which transformers v5 tokenizers don't all have).
+        """
+        tok = self._tokenizer
+        with_special = tok("a")["input_ids"]
+        plain = tok("a", add_special_tokens=False)["input_ids"]
+        n = len(plain)
+        for i in range(len(with_special) - n + 1):
+            if with_special[i:i + n] == plain:
+                return with_special[:i], with_special[i + n:]
+        return [], []
+
+    def _predict_tokens(self, text):
+        """Per-token (offsets, labels, scores) for all of ``text``, in windows."""
         import torch
 
-        self.load()
         tok, model = self._tokenizer, self._model
-        fast = getattr(tok, "is_fast", False)
+        enc = tok(text, add_special_tokens=False, return_offsets_mapping=True)
+        input_ids = enc["input_ids"]
+        offsets = [tuple(int(x) for x in pair) for pair in enc["offset_mapping"]]
+        n = len(input_ids)
+        labels = ["O"] * n
+        scores = [0.0] * n
+        prefix, suffix = self._special_tokens()
+        id2label = model.config.id2label
 
-        inputs = tok(text, return_tensors="pt", truncation=True, return_offsets_mapping=fast)
-        offsets = inputs.pop("offset_mapping", None)
+        for start, end, keep_start, keep_end in windows(n, self.chunk_tokens, self.chunk_overlap):
+            ids = prefix + input_ids[start:end] + suffix
+            batch = {
+                "input_ids": torch.tensor([ids], device=self.device),
+                "attention_mask": torch.ones((1, len(ids)), dtype=torch.long, device=self.device),
+            }
+            # The lock keeps one forward pass at a time, so a shared engine is
+            # safe to call from a worker thread.
+            with self._lock, torch.no_grad():
+                logits = model(**batch).logits[0]
+            logits = logits[len(prefix):len(prefix) + (end - start)]
+            best_prob, best_id = torch.softmax(logits, dim=-1).max(dim=-1)
+            for i in range(keep_start, keep_end):
+                labels[i] = id2label[int(best_id[i - start])]
+                scores[i] = float(best_prob[i - start])
+        return offsets, labels, scores
+
+    def _predict_truncated(self, text):
+        """Slow-tokenizer fallback: one pass, truncated to the model's limit."""
+        import torch
+
+        tok, model = self._tokenizer, self._model
+        log.warning("Tokenizer has no offset mapping; long text is truncated")
+        inputs = tok(text, return_tensors="pt", truncation=True)
         inputs = {k: v.to(self.device) for k, v in inputs.items()}
-
-        # Inference only; the lock keeps one forward pass at a time so a
-        # shared engine is safe to call from a worker thread.
         with self._lock, torch.no_grad():
             logits = model(**inputs).logits[0]
+        best_prob, best_id = torch.softmax(logits, dim=-1).max(dim=-1)
+        labels = [model.config.id2label[int(p)] for p in best_id]
+        scores = [float(p) for p in best_prob]
+        return self._approx_offsets(text, inputs["input_ids"][0]), labels, scores
 
-        probs = torch.softmax(logits, dim=-1)
-        scores, preds = probs.max(dim=-1)
-        id2label = model.config.id2label
-        labels = [id2label[int(p)] for p in preds]
-        scores = [float(s) for s in scores]
-
-        if offsets is not None:
-            offs = [tuple(int(x) for x in pair) for pair in offsets[0].tolist()]
+    def _model_entities(self, text):
+        self.load()
+        if getattr(self._tokenizer, "is_fast", False):
+            offs, labels, scores = self._predict_tokens(text)
         else:
-            offs = self._approx_offsets(text, inputs["input_ids"][0])
+            offs, labels, scores = self._predict_truncated(text)
 
         entities = []
         for label, start, end, conf in spans_from_labels(labels, offs, scores):
@@ -244,7 +334,7 @@ class Engine:
             return []
         entities = self._model_entities(text) if self.use_model else []
         entities.extend(regex_entities(text))
-        return merge_entities(entities)
+        return merge_entities(entities, text)
 
     def redact(self, text: str) -> dict:
         """Return ``{"text": redacted_text, "entities": [entity dicts]}``."""
