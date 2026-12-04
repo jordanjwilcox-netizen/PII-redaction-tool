@@ -47,4 +47,4 @@ Earlier `*_redacted.*` outputs are skipped when scanning folders.
 - `file_ops.py`: .txt/.docx and folder processing, with progress callbacks.
 - `cli.py`: command line.
 - `app.py`: customtkinter desktop UI.
-- `tests/`: `python -m pytest` (uses regex-only mode, no model download).
+- `tests/`: `pip install -r requirements-dev.txt`, then `python -m pytest` (no model download needed).

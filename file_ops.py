@@ -366,35 +366,70 @@ def scrub_docx_properties(doc, engine: Engine | None = None):
         editor.save()
 
 
-def apply_entities_to_paragraph(paragraph, entities):
-    if not paragraph.text.strip():
-        return
-
-    original = paragraph.text
-    redacted = original
-
-    for entity in entities:
-        entity_type = entity.get("type", "REDACTED")
+def _find_spans(text, entities):
+    """Non-overlapping (start, end, type) for every occurrence of each entity
+    value in ``text``. Longer values are placed first."""
+    taken = []
+    for entity in sorted(entities, key=lambda e: len(e.get("value", "")), reverse=True):
         value = entity.get("value", "")
+        if not value:
+            continue
+        start = text.find(value)
+        while start >= 0:
+            end = start + len(value)
+            if all(end <= s or start >= e for s, e, _ in taken):
+                taken.append((start, end, entity.get("type", "REDACTED")))
+            start = text.find(value, start + 1)
+    return sorted(taken)
 
-        if value:
-            redacted = redacted.replace(value, f"[{entity_type}]")
 
-    if redacted == original:
-        return
+def _redact_text_elements(elements, entities) -> bool:
+    """Redact text spread over several w:t elements, editing each in place.
 
-    # Clear normal runs
-    for run in paragraph.runs:
-        run.text = ""
+    A placeholder goes in the element where its value starts; the value's
+    characters are removed from every element they cover. Runs, their
+    formatting, and everything else in them (comment and footnote
+    references, tabs, breaks, pictures) are left alone.
+    Returns True if anything changed.
+    """
+    texts = [el.text or "" for el in elements]
+    full = "".join(texts)
+    spans = _find_spans(full, entities)
+    if not spans:
+        return False
 
-    # Clear visible text inside Word hyperlink XML
-    for hyperlink in paragraph._p.findall(".//w:hyperlink", paragraph._p.nsmap):
-        for r in hyperlink.findall(".//w:r", paragraph._p.nsmap):
-            for t in r.findall(".//w:t", paragraph._p.nsmap):
-                t.text = ""
+    owner = []  # index of the element each character belongs to
+    for k, t in enumerate(texts):
+        owner.extend([k] * len(t))
+    starts = {s: (e, label) for s, e, label in spans}
 
-    # Put final redacted paragraph text back once
-    if paragraph.runs:
-        paragraph.runs[0].text = redacted
-    else:
-        paragraph.add_run(redacted)
+    new = [[] for _ in elements]
+    i = 0
+    while i < len(full):
+        if i in starts:
+            end, label = starts[i]
+            new[owner[i]].append(f"[{label}]")
+            i = end
+            continue
+        new[owner[i]].append(full[i])
+        i += 1
+
+    for el, parts in zip(elements, new):
+        text = "".join(parts)
+        if text != (el.text or ""):
+            el.text = text
+            if text != text.strip():
+                el.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    return True
+
+
+def apply_entities_to_paragraph(paragraph, entities):
+    """Redact a paragraph's visible text (runs and hyperlinks) in place.
+
+    Text inside tracked insertions is left to apply_entities_to_tracked_changes.
+    """
+    ins = qn("w:ins")
+    elements = [t for t in paragraph._p.iter(qn("w:t"))
+                if not any(True for _ in t.iterancestors(ins))]
+    if elements:
+        _redact_text_elements(elements, entities)

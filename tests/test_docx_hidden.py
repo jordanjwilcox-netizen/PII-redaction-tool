@@ -132,3 +132,36 @@ def test_tracked_changes_and_people_part_are_redacted(tmp_path):
     r = docx.Document(out)
     assert r.element.body.find(".//" + qn("w:ins")) is not None
     assert r.element.body.find(".//" + qn("w:del")) is not None
+
+
+def test_comment_and_footnote_anchors_survive_redaction(tmp_path):
+    d = docx.Document()
+    p = d.add_paragraph()
+    p.add_run("Call Jo at 555-")
+    bold = p.add_run("123-4567")  # value split across two runs
+    bold.bold = True
+    p.add_run(" today.")
+    d.add_comment(p.runs, text="check this", author="Reviewer")
+    # footnote reference run, as Word writes it
+    ref_run = OxmlElement("w:r")
+    ref = OxmlElement("w:footnoteReference")
+    ref.set(qn("w:id"), "1")
+    ref_run.append(ref)
+    p._p.append(ref_run)
+    tab_run = p.add_run("after tab jo@example.com")
+    tab_run._r.insert(0, OxmlElement("w:tab"))
+    src = tmp_path / "anchors.docx"
+    d.save(src)
+
+    out = process_file(str(src), ENGINE)["output"]
+    r = docx.Document(out)
+    body = r.paragraphs[0]._p
+    assert r.paragraphs[0].text == "Call Jo at [PHONE] today.\tafter tab [EMAIL]"
+    for tag in ("w:commentRangeStart", "w:commentRangeEnd", "w:commentReference",
+                "w:footnoteReference", "w:tab"):
+        assert body.find(".//" + qn(tag)) is not None, tag
+    assert len(list(r.comments)) == 1
+    # untouched runs keep their formatting; the placeholder sits in the run where the value started
+    runs = r.paragraphs[0].runs
+    assert runs[0].text == "Call Jo at [PHONE]"
+    assert runs[1].bold and runs[1].text == ""
