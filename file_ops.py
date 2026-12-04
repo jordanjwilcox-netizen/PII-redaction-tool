@@ -104,7 +104,11 @@ def apply_entities_to_paragraph(paragraph, entities):
     original = paragraph.text
     redacted = original
 
-    for entity in entities:
+    # Longest values first, so a short value such as a first name cannot
+    # break up a longer one that contains it before it is replaced.
+    ordered = sorted(entities, key=lambda e: len(e.get("value", "")), reverse=True)
+
+    for entity in ordered:
         entity_type = entity.get("type", "REDACTED")
         value = entity.get("value", "")
 
@@ -128,4 +132,4 @@ def apply_entities_to_paragraph(paragraph, entities):
     if paragraph.runs:
         paragraph.runs[0].text = redacted
     else:
-        paragraph.add_run(redacted)
+        paragraph.add_run(redacted)
