@@ -1,0 +1,6 @@
+# Runtime dependencies
+# transformers 5.23+ is the first release with the openai/privacy-filter model
+torch
+transformers>=5.23
+python-docx>=1.2
+customtkinter>=5.2

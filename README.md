@@ -6,6 +6,8 @@ A local AI-powered privacy redaction desktop app built on OpenAI Privacy Filter
 - Redacts emails, phone numbers, SSNs
 - Supports .txt and .docx files
 - Preserves Word formatting
+- Also scrubs hidden Word PII: link addresses (mailto:), field codes, comments, footnotes, tracked-change and comment authors, and document properties (Author, Company...)
+- Long documents are scanned in overlapping chunks, so nothing past the model's input limit is skipped
 - Detects PII using AI + regex fallback
 - Allows for single file and folder level redaction
 - UI lists data identified with confidence score 
@@ -45,4 +47,4 @@ Earlier `*_redacted.*` outputs are skipped when scanning folders.
 - `file_ops.py`: .txt/.docx and folder processing, with progress callbacks.
 - `cli.py`: command line.
 - `app.py`: customtkinter desktop UI.
-- `tests/`: `python -m pytest` (uses regex-only mode, no model download).
+- `tests/`: `pip install -r requirements-dev.txt`, then `python -m pytest` (no model download needed).

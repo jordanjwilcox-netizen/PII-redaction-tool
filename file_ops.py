@@ -7,10 +7,15 @@ engine (model + regex) is used.
 from __future__ import annotations
 
 import os
+import re
+from urllib.parse import unquote
 
 import docx
+from docx.oxml import parse_xml
+from docx.oxml.ns import qn
+from docx.text.paragraph import Paragraph
 
-from engine import Engine, get_default_engine
+from engine import Engine, get_default_engine, regex_entities
 
 SUPPORTED_EXTENSIONS = (".txt", ".docx")
 REDACTED_SUFFIX = "_redacted"
@@ -143,11 +148,43 @@ def redact_docx(path: str, engine: Engine | None = None, output_path: str | None
 
     entities = [e.to_dict() for e in engine.detect(extract_full_docx_text(doc))]
     apply_entities_to_docx(doc, entities)
+    scrub_docx_hidden_pii(doc, entities, engine)
 
     new_path = output_path or output_path_for(path)
     doc.save(new_path)
 
     return {"path": path, "output": new_path, "text": f"Saved DOCX: {new_path}", "entities": entities}
+
+
+# Parts besides the body whose text can hold PII.
+_EXTRA_TEXT_PARTS = ("/word/comments.xml", "/word/footnotes.xml", "/word/endnotes.xml")
+
+
+class _XmlPartEditor:
+    """Edit any part's XML, whether python-docx parsed it or kept it as bytes."""
+
+    def __init__(self, part):
+        self.part = part
+        self.parsed = hasattr(part, "_element")
+        self.root = part._element if self.parsed else parse_xml(part.blob)
+
+    def save(self):
+        if not self.parsed:
+            from lxml import etree
+            self.part._blob = etree.tostring(self.root, xml_declaration=True,
+                                             encoding="UTF-8", standalone=True)
+
+
+def _parts(doc, names=None):
+    for part in doc.part.package.iter_parts():
+        if names is None or str(part.partname) in names:
+            yield part
+
+
+def _extra_editors(doc):
+    if not hasattr(doc, "_pii_extra_editors"):
+        doc._pii_extra_editors = [_XmlPartEditor(p) for p in _parts(doc, _EXTRA_TEXT_PARTS)]
+    return doc._pii_extra_editors
 
 
 def _all_paragraphs(doc):
@@ -159,10 +196,33 @@ def _all_paragraphs(doc):
     for section in doc.sections:
         yield from section.header.paragraphs
         yield from section.footer.paragraphs
+    # comments, footnotes, endnotes
+    for editor in _extra_editors(doc):
+        for p in editor.root.iter(qn("w:p")):
+            yield Paragraph(p, None)
+
+
+_TEXT_TAGS = (qn("w:t"), qn("w:delText"))
+
+
+def _tracked_change_text(paragraph) -> str:
+    """Text inside tracked insertions and deletions, which paragraph.text skips."""
+    parts = []
+    for change in paragraph._p.iter(qn("w:ins"), qn("w:del")):
+        text = "".join(el.text or "" for el in change.iter(*_TEXT_TAGS))
+        if text:
+            parts.append(text)
+    return " ".join(parts)
 
 
 def extract_full_docx_text(doc) -> str:
-    return "\n".join(p.text for p in _all_paragraphs(doc))
+    lines = []
+    for p in _all_paragraphs(doc):
+        lines.append(p.text)
+        tracked = _tracked_change_text(p)
+        if tracked:
+            lines.append(tracked)
+    return "\n".join(lines)
 
 
 def apply_entities_to_docx(doc, entities):
@@ -170,37 +230,206 @@ def apply_entities_to_docx(doc, entities):
     entities = sorted(entities, key=lambda e: len(e.get("value", "")), reverse=True)
     for p in _all_paragraphs(doc):
         apply_entities_to_paragraph(p, entities)
+        apply_entities_to_tracked_changes(p, entities)
+
+
+def apply_entities_to_tracked_changes(paragraph, entities):
+    """Redact the text of each tracked insertion (w:ins) and deletion (w:del).
+
+    The change's text is redacted as a whole, so a value split across its runs
+    is still found; the result goes in its first text element and the rest are
+    emptied, keeping the change itself (and its formatting) in place.
+    """
+    for change in paragraph._p.iter(qn("w:ins"), qn("w:del")):
+        elements = list(change.iter(*_TEXT_TAGS))
+        original = "".join(el.text or "" for el in elements)
+        if not original.strip():
+            continue
+        redacted = redact_string(original, entities)
+        if redacted == original:
+            continue
+        elements[0].text = redacted
+        for el in elements[1:]:
+            el.text = ""
+        if redacted != redacted.strip():
+            elements[0].set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+
+
+def redact_string(value: str, entities) -> str:
+    """Replace known entity values in a string, then any regex matches."""
+    for entity in entities:
+        v = entity.get("value", "")
+        if v:
+            value = value.replace(v, f"[{entity.get('type', 'REDACTED')}]")
+    for e in sorted(regex_entities(value), key=lambda e: e.start, reverse=True):
+        value = value[:e.start] + f"[{e.type}]" + value[e.end:]
+    return value
+
+
+def redact_link_target(target: str, entities) -> str:
+    """Redact a hyperlink address. mailto: and tel: links lose the whole address."""
+    lower = target.lower()
+    if lower.startswith("mailto:"):
+        return "mailto:[EMAIL]"
+    if lower.startswith(("tel:", "callto:", "sms:")):
+        return target.split(":", 1)[0] + ":[PHONE]"
+    decoded = unquote(target)
+    redacted = redact_string(decoded, entities)
+    return target if redacted == decoded else redacted
+
+
+# Attributes that name a person: replaced with these values.
+_PERSON_ATTRS = {"author": "Redacted", "initials": "", "userId": "", "providerId": ""}
+
+_FIELD_LINK = re.compile(r'(HYPERLINK\s+")([^"]*)(")', re.IGNORECASE)
+
+
+def _redact_field_code(code: str, entities) -> str:
+    code = _FIELD_LINK.sub(lambda m: m.group(1) + redact_link_target(m.group(2), entities) + m.group(3), code)
+    return redact_string(code, entities)
+
+
+def scrub_docx_hidden_pii(doc, entities, engine: Engine | None = None):
+    """Redact PII that isn't visible text: hyperlink addresses, field codes,
+    document properties, and the author names on comments and tracked changes."""
+    engine = engine or get_default_engine()
+
+    for part in _parts(doc):
+        # Hyperlink addresses (e.g. mailto:jane@example.com behind "Email me")
+        for rel in part.rels.values():
+            if rel.is_external and rel.reltype.endswith("/hyperlink"):
+                rel._target = redact_link_target(rel._target, entities)
+
+    word_parts = [p for p in _parts(doc) if str(p.partname).startswith("/word/")
+                  and str(p.partname).endswith(".xml")]
+    editors = {id(e.part): e for e in _extra_editors(doc)}
+    for part in word_parts:
+        editor = editors.get(id(part))
+        if editor is None:
+            try:
+                editor = _XmlPartEditor(part)
+            except Exception:  # not XML we can parse; leave it
+                continue
+        changed = False
+        # Field codes: { HYPERLINK "mailto:..." } and simple fields
+        for el in editor.root.iter(qn("w:instrText")):
+            if el.text:
+                new = _redact_field_code(el.text, entities)
+                changed |= new != el.text
+                el.text = new
+        for el in editor.root.iter(qn("w:fldSimple")):
+            instr = el.get(qn("w:instr"))
+            if instr:
+                new = _redact_field_code(instr, entities)
+                changed |= new != instr
+                el.set(qn("w:instr"), new)
+        # Who wrote comments and tracked changes. Matched by local name, so
+        # w:author and w15:author (word/people.xml) are both covered.
+        for el in editor.root.iter():
+            for attr, value in list(el.attrib.items()):
+                name = attr.rsplit("}", 1)[-1]
+                if name in _PERSON_ATTRS and value:
+                    el.set(attr, _PERSON_ATTRS[name])
+                    changed = True
+        if changed or id(part) in editors:
+            editor.save()
+
+    scrub_docx_properties(doc, engine)
+
+
+def scrub_docx_properties(doc, engine: Engine | None = None):
+    """Clear author fields and redact the other document properties."""
+    engine = engine or get_default_engine()
+    props = doc.core_properties
+    props.author = ""
+    props.last_modified_by = ""
+    for name in ("title", "subject", "keywords", "comments", "category",
+                 "content_status", "identifier", "version", "language"):
+        value = getattr(props, name) or ""
+        if value.strip():
+            setattr(props, name, engine.redact(value)["text"])
+
+    # docProps/app.xml: Company and Manager
+    for part in _parts(doc, ("/docProps/app.xml",)):
+        editor = _XmlPartEditor(part)
+        for el in editor.root.iter():
+            if isinstance(el.tag, str) and el.tag.split("}")[-1] in ("Company", "Manager") and el.text:
+                el.text = ""
+        editor.save()
+
+    # docProps/custom.xml: user-defined properties
+    for part in _parts(doc, ("/docProps/custom.xml",)):
+        editor = _XmlPartEditor(part)
+        for el in editor.root.iter():
+            if isinstance(el.tag, str) and el.tag.split("}")[-1] in ("lpwstr", "lpstr", "bstr") and el.text:
+                el.text = engine.redact(el.text)["text"]
+        editor.save()
+
+
+def _find_spans(text, entities):
+    """Non-overlapping (start, end, type) for every occurrence of each entity
+    value in ``text``. Longer values are placed first."""
+    taken = []
+    for entity in sorted(entities, key=lambda e: len(e.get("value", "")), reverse=True):
+        value = entity.get("value", "")
+        if not value:
+            continue
+        start = text.find(value)
+        while start >= 0:
+            end = start + len(value)
+            if all(end <= s or start >= e for s, e, _ in taken):
+                taken.append((start, end, entity.get("type", "REDACTED")))
+            start = text.find(value, start + 1)
+    return sorted(taken)
+
+
+def _redact_text_elements(elements, entities) -> bool:
+    """Redact text spread over several w:t elements, editing each in place.
+
+    A placeholder goes in the element where its value starts; the value's
+    characters are removed from every element they cover. Runs, their
+    formatting, and everything else in them (comment and footnote
+    references, tabs, breaks, pictures) are left alone.
+    Returns True if anything changed.
+    """
+    texts = [el.text or "" for el in elements]
+    full = "".join(texts)
+    spans = _find_spans(full, entities)
+    if not spans:
+        return False
+
+    owner = []  # index of the element each character belongs to
+    for k, t in enumerate(texts):
+        owner.extend([k] * len(t))
+    starts = {s: (e, label) for s, e, label in spans}
+
+    new = [[] for _ in elements]
+    i = 0
+    while i < len(full):
+        if i in starts:
+            end, label = starts[i]
+            new[owner[i]].append(f"[{label}]")
+            i = end
+            continue
+        new[owner[i]].append(full[i])
+        i += 1
+
+    for el, parts in zip(elements, new):
+        text = "".join(parts)
+        if text != (el.text or ""):
+            el.text = text
+            if text != text.strip():
+                el.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    return True
 
 
 def apply_entities_to_paragraph(paragraph, entities):
-    if not paragraph.text.strip():
-        return
+    """Redact a paragraph's visible text (runs and hyperlinks) in place.
 
-    original = paragraph.text
-    redacted = original
-
-    for entity in entities:
-        entity_type = entity.get("type", "REDACTED")
-        value = entity.get("value", "")
-
-        if value:
-            redacted = redacted.replace(value, f"[{entity_type}]")
-
-    if redacted == original:
-        return
-
-    # Clear normal runs
-    for run in paragraph.runs:
-        run.text = ""
-
-    # Clear visible text inside Word hyperlink XML
-    for hyperlink in paragraph._p.findall(".//w:hyperlink", paragraph._p.nsmap):
-        for r in hyperlink.findall(".//w:r", paragraph._p.nsmap):
-            for t in r.findall(".//w:t", paragraph._p.nsmap):
-                t.text = ""
-
-    # Put final redacted paragraph text back once
-    if paragraph.runs:
-        paragraph.runs[0].text = redacted
-    else:
-        paragraph.add_run(redacted)
+    Text inside tracked insertions is left to apply_entities_to_tracked_changes.
+    """
+    ins = qn("w:ins")
+    elements = [t for t in paragraph._p.iter(qn("w:t"))
+                if not any(True for _ in t.iterancestors(ins))]
+    if elements:
+        _redact_text_elements(elements, entities)
